@@ -36,7 +36,7 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("target.object", render_config(FAKE_PLUGIN, 24, ""))
 
     def test_render_clamps_to_ui_range(self):
-        self.assertIn('"Attenuation Limit (dB)" 40', render_config(FAKE_PLUGIN, 100, MIC))
+        self.assertIn('"Attenuation Limit (dB)" 100', render_config(FAKE_PLUGIN, 150, MIC))
         self.assertIn('"Attenuation Limit (dB)" 0', render_config(FAKE_PLUGIN, -5, MIC))
 
     def test_render_escapes_source_name(self):
