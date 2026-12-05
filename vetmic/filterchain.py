@@ -20,7 +20,7 @@ Two things the brief could not know, verified on the target machine:
 Applied substitutions on the extracted upstream entry:
 - plugin path -> the installed plugin found on this machine
 - "Attenuation Limit (dB)" 100 -> the slider value (clamped to the
-  plugin's real 0-100 dB port range and the 0-40 dB UI range)
+  plugin's real 0-100 dB port range and the UI range in state.py)
 - descriptions -> "<AppName> — Noise-Canceling Microphone"
 - capture.props += target.object (selected mic, omitted if none chosen)
 - playback.props += a stable node.name/description so the default

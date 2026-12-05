@@ -46,7 +46,7 @@ scripts/install-plugin.sh --system   # -> /usr/lib/ladspa/libdeep_filter_ladspa.
 
 Launch **VetMic** from the app menu or run `vetmic`. The tray menu toggles
 noise suppression; Settings picks the physical microphone, the suppression
-strength (Attenuation Limit, 0–40 dB, default 24 dB, applied on slider
+strength (Attenuation Limit, 0–100 dB, default 24 dB, applied on slider
 release — expect a sub-second dropout), whether VetMic becomes the default
 microphone while enabled (your previous default is restored on disable/quit;
 the default *output* is never touched), and autostart on login.
@@ -83,9 +83,9 @@ Three separate pieces:
 ## Measured on the target machine (flagged in the v1 PRs)
 
 - **Attenuation Limit range is 0–100 dB**, read from the plugin's LADSPA
-  descriptor — wider than the brief's 0–40 dB slider. The slider stays
-  0–40 dB (values are clamped to the real port range); widen it in the
-  PR discussion if wanted.
+  descriptor — wider than the brief's original 0–40 dB slider. The
+  slider was widened to the full 0–100 dB range by decision on
+  2026-12-04 (values are still clamped to the real port range).
 - The upstream template is a config *fragment*: running it directly via
   `pipewire -c` fails, so the rendered file wraps the verbatim filter
   graph with the base modules from PipeWire's own `filter-chain.conf`
