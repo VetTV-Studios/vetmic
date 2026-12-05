@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VetMic
+Comment=AI microphone noise suppression (DeepFilterNet on PipeWire)
+Exec=vetmic
+Icon=vetmic
+Categories=AudioVideo;Audio;
+Keywords=microphone;noise;suppression;DeepFilterNet;PipeWire;
+Terminal=false

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec env PYTHONPATH="/usr/share/vetmic${PYTHONPATH:+:$PYTHONPATH}" python3 -m vetmic "$@"
