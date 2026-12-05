@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 *.pkg.tar.*
+libdeep_filter_ladspa-*.so
 pkg/
 src/
 *.log
