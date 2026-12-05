@@ -9,11 +9,13 @@ from pathlib import Path
 
 from . import APP_SLUG
 
-# Brief-specified slider range/default. The plugin's real port range is
-# 0-100 dB (read from its LADSPA descriptor); values are clamped to the
-# intersection of this UI range and the plugin range before rendering.
+# Slider range/default. The plugin's real port range is 0-100 dB (read
+# from its LADSPA descriptor); v1 shipped capped at the brief's 0-40 dB
+# and was widened to the full range by Aaron's decision (2026-12-04).
+# Values are clamped to the intersection of this UI range and the
+# plugin range before rendering.
 SLIDER_MIN_DB = 0
-SLIDER_MAX_DB = 40
+SLIDER_MAX_DB = 100
 SLIDER_DEFAULT_DB = 24
 
 
