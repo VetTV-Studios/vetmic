@@ -1,0 +1,370 @@
+"""Tray app + settings window. Owns all UI and state; no audio code."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFormLayout, QLabel, QMenu,
+    QMessageBox, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+from . import APP_NAME, APP_SLUG, VIRTUAL_SOURCE_NAME
+from .filterchain import FilterChainProcess, generated_config_path, render_config
+from .plugin import find_plugin
+from .sources import (
+    get_default_source, list_capture_sources, set_default_source, source_exists,
+)
+from .state import (
+    SLIDER_MAX_DB, SLIDER_MIN_DB, State, autostart_path, setup_logging, state_dir,
+)
+
+logger = setup_logging()
+
+
+def make_icon(enabled: bool) -> QIcon:
+    """Programmatic microphone icon; green dot on, grey + slash off."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    body = QColor("#3daee9") if enabled else QColor("#7f8c8d")
+    painter.setBrush(body)
+    painter.setPen(Qt.NoPen)
+    painter.drawRoundedRect(24, 6, 16, 30, 8, 8)          # mic capsule
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(body, 4))
+    painter.drawArc(14, 14, 36, 36, 180 * 16, 180 * 16)   # cradle
+    painter.drawLine(32, 50, 32, 58)                      # stem
+    painter.drawLine(20, 58, 44, 58)                      # base
+    if enabled:
+        painter.setBrush(QColor("#27ae60"))
+        painter.setPen(QPen(QColor("white"), 2))
+        painter.drawEllipse(42, 42, 18, 18)
+    else:
+        painter.setPen(QPen(QColor("#c0392b"), 5))
+        painter.drawLine(12, 52, 52, 12)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _autostart_exec() -> str:
+    installed = Path(f"/usr/bin/{APP_SLUG}")
+    if installed.exists():
+        return str(installed)
+    repo_root = Path(__file__).resolve().parent.parent
+    return f"env PYTHONPATH={repo_root} {sys.executable} -m {APP_SLUG}"
+
+
+def set_autostart(enabled: bool) -> None:
+    path = autostart_path()
+    if enabled:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "[Desktop Entry]\nType=Application\n"
+            f"Name={APP_NAME}\n"
+            f"Exec={_autostart_exec()}\n"
+            f"Icon={APP_SLUG}\n"
+            "Comment=AI microphone noise suppression\n"
+            "X-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+
+
+class SettingsWindow(QWidget):
+    def __init__(self, controller: "Controller") -> None:
+        super().__init__()
+        self.controller = controller
+        self.setWindowTitle(f"{APP_NAME} Settings")
+        self.setWindowIcon(make_icon(controller.state.enabled))
+
+        self.mic_combo = QComboBox()
+        self.mic_combo.currentIndexChanged.connect(controller.on_mic_changed)
+
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(SLIDER_MIN_DB, SLIDER_MAX_DB)
+        self.slider.setValue(controller.state.attenuation_db)
+        self.slider.valueChanged.connect(self._update_slider_label)
+        self.slider.sliderReleased.connect(controller.on_slider_released)
+        self.slider_label = QLabel()
+        self._update_slider_label(controller.state.attenuation_db)
+        hint = QLabel("Applying a new strength restarts noise suppression "
+                      "and causes a brief (sub-second) audio dropout.")
+        hint.setWordWrap(True)
+
+        self.default_checkbox = QCheckBox(
+            f"Set {APP_NAME} as default microphone while enabled")
+        self.default_checkbox.setChecked(controller.state.set_default)
+        self.default_checkbox.toggled.connect(controller.on_set_default_toggled)
+
+        self.autostart_checkbox = QCheckBox(f"Start {APP_NAME} on login")
+        self.autostart_checkbox.setChecked(controller.state.autostart)
+        self.autostart_checkbox.toggled.connect(controller.on_autostart_toggled)
+
+        form = QFormLayout()
+        form.addRow("Microphone:", self.mic_combo)
+        form.addRow(self.slider_label, self.slider)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(hint)
+        layout.addWidget(self.default_checkbox)
+        layout.addWidget(self.autostart_checkbox)
+
+    def _update_slider_label(self, value: int) -> None:
+        self.slider_label.setText(f"Strength (Attenuation Limit): {value} dB")
+
+    def refresh_mics(self) -> None:
+        selected = self.controller.state.source_name
+        self.mic_combo.blockSignals(True)
+        self.mic_combo.clear()
+        for source in list_capture_sources({VIRTUAL_SOURCE_NAME}):
+            self.mic_combo.addItem(source.description, source.name)
+            if source.name == selected:
+                self.mic_combo.setCurrentIndex(self.mic_combo.count() - 1)
+        self.mic_combo.blockSignals(False)
+
+
+class Controller(QObject):
+    def __init__(self, app: QApplication) -> None:
+        super().__init__()
+        self.app = app
+        self.state = State.load()
+        self.process = FilterChainProcess()
+        self._pending_default = False
+
+        self.settings = SettingsWindow(self)
+        self.settings.refresh_mics()
+
+        self.tray = QSystemTrayIcon(make_icon(False))
+        self.tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        self.toggle_action = QAction("Noise suppression", self, checkable=True)
+        self.toggle_action.triggered.connect(self.on_toggle)
+        menu.addAction(self.toggle_action)
+        self.default_action = QAction("Set as default mic", self, checkable=True)
+        self.default_action.setChecked(self.state.set_default)
+        self.default_action.triggered.connect(
+            lambda checked: self.settings.default_checkbox.setChecked(checked))
+        menu.addAction(self.default_action)
+        menu.addSeparator()
+        settings_action = QAction("Settings…", self)
+        settings_action.triggered.connect(self.show_settings)
+        menu.addAction(settings_action)
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(self.quit)
+        menu.addAction(quit_action)
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    # -- startup / shutdown -------------------------------------------------
+    def startup(self) -> None:
+        if find_plugin() is None:
+            self._show_plugin_missing()
+            self.state.enabled = False
+            self._restore_stale_default()
+            self._sync_ui()
+            return
+        self._restore_stale_default()
+        if self.state.enabled:
+            self.enable()
+        self._sync_ui()
+
+    def _restore_stale_default(self) -> None:
+        """If a previous run died while our source was default, restore it."""
+        prev = self.state.previous_default_source
+        if prev and get_default_source() == VIRTUAL_SOURCE_NAME and not self.process.running:
+            if set_default_source(prev):
+                logger.info("Restored stale default source %s", prev)
+            self.state.previous_default_source = ""
+            self.state.save()
+
+    def quit(self) -> None:
+        # Clean up now, but keep state.enabled so autostart relaunch
+        # restores suppression without user action.
+        self._stop_and_restore()
+        self.state.save()
+        self.app.quit()
+
+    # -- enable / disable / apply -------------------------------------------
+    def enable(self) -> bool:
+        plugin = find_plugin()
+        if plugin is None:
+            self._show_plugin_missing()
+            return False
+        if self.state.set_default and not self.state.previous_default_source:
+            current = get_default_source()
+            if current and current != VIRTUAL_SOURCE_NAME:
+                self.state.previous_default_source = current
+        self._render_and_start(plugin)
+        self.state.enabled = True
+        self.state.save()
+        self._sync_ui()
+        logger.info("Noise suppression enabled (source=%s, %d dB)",
+                    self.state.source_name or "<default>", self.state.attenuation_db)
+        return True
+
+    def disable(self) -> None:
+        self._stop_and_restore()
+        self.state.enabled = False
+        self.state.save()
+        self._sync_ui()
+        logger.info("Noise suppression disabled")
+
+    def _render_and_start(self, plugin: Path) -> None:
+        config_path = generated_config_path()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            render_config(plugin, self.state.attenuation_db, self.state.source_name),
+            encoding="utf-8")
+        self.process.start(config_path)
+        self._pending_default = self.state.set_default
+
+    def _apply(self) -> None:
+        """Re-render + restart the child (brief dropout on apply)."""
+        if not self.state.enabled:
+            return
+        plugin = find_plugin()
+        if plugin is None:
+            self.disable()
+            self._show_plugin_missing()
+            return
+        current = get_default_source()
+        if (self.state.set_default and not self.state.previous_default_source
+                and current and current != VIRTUAL_SOURCE_NAME):
+            self.state.previous_default_source = current
+        self._render_and_start(plugin)
+        self.state.save()
+
+    def _stop_and_restore(self) -> None:
+        self.process.stop()
+        self._pending_default = False
+        prev = self.state.previous_default_source
+        if prev:
+            if set_default_source(prev):
+                logger.info("Restored default source %s", prev)
+            else:
+                logger.warning("Could not restore default source %s", prev)
+            self.state.previous_default_source = ""
+
+    # -- UI callbacks ---------------------------------------------------------
+    def on_toggle(self, checked: bool) -> None:
+        if checked:
+            if not self.enable():
+                self.toggle_action.setChecked(False)
+        else:
+            self.disable()
+
+    def on_mic_changed(self, _index: int) -> None:
+        name = self.settings.mic_combo.currentData() or ""
+        if name == self.state.source_name:
+            return
+        self.state.source_name = name
+        self.state.save()
+        self._apply()
+
+    def on_slider_released(self) -> None:
+        value = self.settings.slider.value()
+        if value == self.state.attenuation_db:
+            return
+        self.state.attenuation_db = value
+        self.state.save()
+        self._apply()
+
+    def on_set_default_toggled(self, checked: bool) -> None:
+        self.state.set_default = checked
+        self.default_action.setChecked(checked)
+        if self.state.enabled:
+            if checked:
+                current = get_default_source()
+                if not self.state.previous_default_source and current != VIRTUAL_SOURCE_NAME:
+                    self.state.previous_default_source = current
+                self._pending_default = True
+            else:
+                prev = self.state.previous_default_source
+                if prev:
+                    set_default_source(prev)
+                    self.state.previous_default_source = ""
+                self._pending_default = False
+        self.state.save()
+
+    def on_autostart_toggled(self, checked: bool) -> None:
+        try:
+            set_autostart(checked)
+        except OSError as error:
+            logger.error("Autostart update failed: %s", error)
+            QMessageBox.critical(self.settings, APP_NAME,
+                                 f"Could not update autostart entry:\n{error}")
+            self.settings.autostart_checkbox.blockSignals(True)
+            self.settings.autostart_checkbox.setChecked(not checked)
+            self.settings.autostart_checkbox.blockSignals(False)
+            return
+        self.state.autostart = checked
+        self.state.save()
+
+    def show_settings(self) -> None:
+        self.settings.refresh_mics()
+        self.settings.show()
+        self.settings.raise_()
+        self.settings.activateWindow()
+
+    # -- polling --------------------------------------------------------------
+    def _poll(self) -> None:
+        if self._pending_default and self.process.running:
+            if source_exists(VIRTUAL_SOURCE_NAME):
+                if set_default_source(VIRTUAL_SOURCE_NAME):
+                    logger.info("Default source set to %s", VIRTUAL_SOURCE_NAME)
+                self._pending_default = False
+        if self.state.enabled and not self.process.running:
+            logger.error("Filter-chain process exited unexpectedly; disabling")
+            self._stop_and_restore()
+            self.state.enabled = False
+            self.state.save()
+            self._sync_ui()
+            self.tray.showMessage(
+                APP_NAME, "Noise suppression stopped unexpectedly. "
+                f"See {state_dir() / 'filter-chain.log'}.",
+                QSystemTrayIcon.Critical, 5000)
+
+    # -- helpers ----------------------------------------------------------------
+    def _sync_ui(self) -> None:
+        enabled = self.state.enabled
+        self.tray.setIcon(make_icon(enabled))
+        self.toggle_action.blockSignals(True)
+        self.toggle_action.setChecked(enabled)
+        self.toggle_action.blockSignals(False)
+        self.tray.setToolTip(f"{APP_NAME} — {'on' if enabled else 'off'}")
+
+    def _show_plugin_missing(self) -> None:
+        logger.error("DeepFilterNet LADSPA plugin not found")
+        script = Path(f"/usr/share/{APP_SLUG}/scripts/install-plugin.sh")
+        instruction = (f"Run:\n  {script} --user" if script.exists() else
+                       f"From the {APP_NAME} repo, run:\n  scripts/install-plugin.sh --user")
+        QMessageBox.critical(
+            self.settings, APP_NAME,
+            "The DeepFilterNet noise-suppression plugin is not installed.\n\n"
+            f"{instruction}\n\n"
+            "That downloads the pinned plugin to ~/.ladspa/ "
+            "(system installs put it in /usr/lib/ladspa/). "
+            f"Then re-launch {APP_NAME}.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    app = QApplication(argv if argv is not None else sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName("VetTV-Studios")
+    app.setQuitOnLastWindowClosed(False)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        logger.error("No system tray available on this desktop")
+        QMessageBox.critical(None, APP_NAME, "No system tray available on this desktop.")
+        return 1
+    controller = Controller(app)
+    controller.startup()
+    return app.exec()
