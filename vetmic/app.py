@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFormLayout, QLabel, QMenu,
@@ -13,9 +15,13 @@ from PySide6.QtWidgets import (
 
 from . import APP_NAME, APP_SLUG, VIRTUAL_SOURCE_NAME
 from .filterchain import FilterChainProcess, generated_config_path, render_config
+from .health import (
+    HealthAction, HealthState, HealthTracker, PairSample, sample_pair, watchdog_log,
+)
 from .plugin import find_plugin
 from .sources import (
-    get_default_source, list_capture_sources, set_default_source, source_exists,
+    PendingVolumeFix, get_default_source, get_source_volume_percent,
+    list_capture_sources, set_default_source, set_source_volume, source_exists,
 )
 from .state import (
     SLIDER_MAX_DB, SLIDER_MIN_DB, State, autostart_path, setup_logging, state_dir,
@@ -24,8 +30,22 @@ from .state import (
 logger = setup_logging()
 
 
-def make_icon(enabled: bool) -> QIcon:
-    """Programmatic microphone icon; green dot on, grey + slash off."""
+HEALTH_TEXT = {
+    HealthState.VERIFYING: "on, verifying output…",
+    HealthState.PASSING: "on, output passing ✓",
+    HealthState.REBUILDING: "rebuilding filter chain…",
+    HealthState.FAILED: "FAILED — output silent",
+}
+_HEALTH_DOT = {
+    HealthState.VERIFYING: "#e67e22",
+    HealthState.PASSING: "#27ae60",
+    HealthState.REBUILDING: "#e67e22",
+    HealthState.FAILED: "#c0392b",
+}
+
+
+def make_icon(enabled: bool, health: HealthState = HealthState.PASSING) -> QIcon:
+    """Mic icon: measured-state dot on (green/amber/red), grey + slash off."""
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
@@ -40,7 +60,7 @@ def make_icon(enabled: bool) -> QIcon:
     painter.drawLine(32, 50, 32, 58)                      # stem
     painter.drawLine(20, 58, 44, 58)                      # base
     if enabled:
-        painter.setBrush(QColor("#27ae60"))
+        painter.setBrush(QColor(_HEALTH_DOT[health]))
         painter.setPen(QPen(QColor("white"), 2))
         painter.drawEllipse(42, 42, 18, 18)
     else:
@@ -129,12 +149,17 @@ class SettingsWindow(QWidget):
 
 
 class Controller(QObject):
+    _health_sampled = Signal(object)  # PairSample | None, from worker thread
+
     def __init__(self, app: QApplication) -> None:
         super().__init__()
         self.app = app
         self.state = State.load()
         self.process = FilterChainProcess()
         self._pending_default = False
+        self._pending_volume: PendingVolumeFix | None = None
+        self._health = HealthTracker()
+        self._sampling = False
 
         self.settings = SettingsWindow(self)
         self.settings.refresh_mics()
@@ -150,6 +175,12 @@ class Controller(QObject):
         self.default_action.triggered.connect(
             lambda checked: self.settings.default_checkbox.setChecked(checked))
         menu.addAction(self.default_action)
+        self.status_action = QAction("Status: off", self, enabled=False)
+        menu.addAction(self.status_action)
+        self.restore_action = QAction("Restore previous microphone", self)
+        self.restore_action.triggered.connect(self.disable)
+        self.restore_action.setVisible(False)
+        menu.addAction(self.restore_action)
         menu.addSeparator()
         settings_action = QAction("Settings…", self)
         settings_action.triggered.connect(self.show_settings)
@@ -164,6 +195,11 @@ class Controller(QObject):
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._poll)
         self._timer.start()
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(2500)
+        self._health_timer.timeout.connect(self._health_tick)
+        self._health_sampled.connect(self._on_health_sample)
 
     # -- startup / shutdown -------------------------------------------------
     def startup(self) -> None:
@@ -227,6 +263,13 @@ class Controller(QObject):
             encoding="utf-8")
         self.process.start(config_path)
         self._pending_default = self.state.set_default
+        # One volume fix per chain (re)start, applied in _poll once the
+        # node appears — covers enable, settings apply, watchdog rebuild.
+        self._pending_volume = PendingVolumeFix()
+        self._health.started(time.monotonic())
+        if not self._health_timer.isActive():
+            self._health_timer.start()
+        self._sync_ui()
 
     def _apply(self) -> None:
         """Re-render + restart the child (brief dropout on apply)."""
@@ -247,6 +290,8 @@ class Controller(QObject):
     def _stop_and_restore(self) -> None:
         self.process.stop()
         self._pending_default = False
+        self._pending_volume = None
+        self._health_timer.stop()
         prev = self.state.previous_default_source
         if prev:
             if set_default_source(prev):
@@ -316,8 +361,87 @@ class Controller(QObject):
         self.settings.raise_()
         self.settings.activateWindow()
 
+    # -- output health watchdog ------------------------------------------------
+    def _health_input_name(self) -> str:
+        if self.state.source_name:
+            return self.state.source_name
+        if self.state.previous_default_source:
+            return self.state.previous_default_source
+        current = get_default_source()
+        return current if current != VIRTUAL_SOURCE_NAME else ""
+
+    def _health_tick(self) -> None:
+        if (self._sampling or not self.state.enabled or not self.process.running
+                or self._health.state is HealthState.FAILED):
+            return
+        input_name = self._health_input_name()
+        if not input_name:
+            return  # cannot tell speech from silence; stay unverified
+        output_name = VIRTUAL_SOURCE_NAME if source_exists(VIRTUAL_SOURCE_NAME) else None
+        self._sampling = True
+
+        def work() -> None:
+            try:
+                self._health_sampled.emit(sample_pair(input_name, output_name))
+            finally:
+                self._sampling = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_health_sample(self, pair: PairSample | None) -> None:
+        if pair is None or not self.state.enabled:
+            return  # inconclusive window: sampler failed, never judge on it
+        action = self._health.observe(pair, time.monotonic())
+        if action is HealthAction.PASSING:
+            watchdog_log.info(
+                "output verified passing (input %.1f dBFS, output %.1f dBFS)",
+                pair.input.rms_dbfs, pair.output.rms_dbfs)
+            self._sync_ui()
+        elif action is HealthAction.REBUILD:
+            watchdog_log.error(
+                "silent output confirmed (input %.1f dBFS, output %.1f dBFS, "
+                "zero-fraction %.3f); rebuild %d/%d",
+                pair.input.rms_dbfs, pair.output.rms_dbfs,
+                pair.output.zero_fraction,
+                self._health.rebuilds_done, self._health.max_rebuilds)
+            self._sync_ui()
+            self._apply()  # same restart path as the manual apply/toggle
+        elif action is HealthAction.FAIL_FINAL:
+            watchdog_log.error(
+                "silent output persists after %d rebuilds (input %.1f dBFS, "
+                "output %.1f dBFS); giving up, user action needed",
+                self._health.max_rebuilds,
+                pair.input.rms_dbfs, pair.output.rms_dbfs)
+            self._health_timer.stop()
+            self._sync_ui()
+            self.tray.showMessage(
+                APP_NAME,
+                "Noise suppression output is silent and rebuilds did not "
+                "fix it. Use 'Restore previous microphone' in the tray "
+                f"menu. Log: {state_dir() / 'filter-chain.log'}",
+                QSystemTrayIcon.Critical, 10000)
+
     # -- polling --------------------------------------------------------------
     def _poll(self) -> None:
+        if self._pending_volume is not None and self.process.running:
+            # Must settle before the watchdog's first judged window:
+            # _poll runs every 1 s and PendingVolumeFix settles 1.5 s
+            # after first sight of the node. Measured end to end
+            # 2026-12-08: confirmed at enable+3.8 s with a 2.0 s
+            # settle; shortened to 1.5 s for margin inside the
+            # watchdog's 4 s grace (health.py).
+            percent = (get_source_volume_percent(VIRTUAL_SOURCE_NAME)
+                       if source_exists(VIRTUAL_SOURCE_NAME) else None)
+            action = self._pending_volume.observe(percent, time.monotonic())
+            if action == "set":
+                if set_source_volume(VIRTUAL_SOURCE_NAME):
+                    logger.info("Virtual source volume set to 100%% (was %s%%)",
+                                percent)
+                else:
+                    logger.warning("Could not set virtual source volume")
+            elif action == "done":
+                logger.info("Virtual source volume confirmed at 100%")
+                self._pending_volume = None
         if self._pending_default and self.process.running:
             if source_exists(VIRTUAL_SOURCE_NAME):
                 if set_default_source(VIRTUAL_SOURCE_NAME):
@@ -336,12 +460,19 @@ class Controller(QObject):
 
     # -- helpers ----------------------------------------------------------------
     def _sync_ui(self) -> None:
+        # Tray shows measured state only: from enable until the watchdog's
+        # first judged-good window it says "verifying", never "on ✓".
         enabled = self.state.enabled
-        self.tray.setIcon(make_icon(enabled))
+        health = self._health.state
+        self.tray.setIcon(make_icon(enabled, health))
         self.toggle_action.blockSignals(True)
         self.toggle_action.setChecked(enabled)
         self.toggle_action.blockSignals(False)
-        self.tray.setToolTip(f"{APP_NAME} — {'on' if enabled else 'off'}")
+        text = HEALTH_TEXT[health] if enabled else "off"
+        self.tray.setToolTip(f"{APP_NAME} — {text}")
+        self.status_action.setText(f"Status: {text}")
+        self.restore_action.setVisible(
+            enabled and health is HealthState.FAILED)
 
     def _show_plugin_missing(self) -> None:
         logger.error("DeepFilterNet LADSPA plugin not found")

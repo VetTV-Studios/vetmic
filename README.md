@@ -85,6 +85,31 @@ the default *output* is never touched), and autostart on login.
 State lives in `~/.config/vetmic/config.json`; logs in
 `~/.local/state/vetmic/` (`app.log`, `filter-chain.log`).
 
+## Output health watchdog
+
+On 2026-12-06 VetMic failed silently: the filter chain was alive while
+the virtual source delivered pure zeros, and the tray showed "on" the
+whole time. So while suppression is enabled, VetMic now measures the
+audio itself: every ~2.5 s it samples 1 s from the physical mic and
+from the VetMic source at the same time (`pw-record` by node name,
+RMS in dBFS). A window is a failure when the capture side has
+speech-level signal (RMS ≥ −28 dBFS) while the output is ~zero
+(RMS ≤ −60 dBFS and ≥ 40 dB below the input); 3 consecutive failure
+windows confirm it. Quiet input is never judged, so a silent user
+cannot trigger anything, and the 4 s after a (re)start are grace while
+WirePlumber re-links.
+
+On a confirmed failure the chain is rebuilt exactly as a manual apply
+does it (re-render, restart the supervised `pipewire -c` child,
+re-establish the default source), then re-verified. At most 3 rebuilds
+are attempted; after that the watchdog stops, the tray shows
+**FAILED — output silent**, and the tray menu offers one-click
+**Restore previous microphone**. The tray only ever shows measured
+state — enabled-and-passing, verifying/rebuilding, or failed — never
+"on ✓" on trust. Every failure, rebuild, and outcome is logged with
+timestamps to `~/.local/state/vetmic/filter-chain.log`. Thresholds and
+the measurements behind them are documented in `vetmic/health.py`.
+
 ## Dev mode
 
 Run straight from the repo (plugin in `~/.ladspa/` via the script above,
