@@ -28,8 +28,11 @@ Applied substitutions on the extracted upstream entry:
 """
 from __future__ import annotations
 
+import ctypes
 import os
+import signal
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from . import APP_NAME, VIRTUAL_SOURCE_DESCRIPTION, VIRTUAL_SOURCE_NAME
@@ -127,6 +130,18 @@ def generated_config_path() -> Path:
     return config_dir() / GENERATED_CONFIG_NAME
 
 
+def _set_parent_death_signal() -> None:
+    """Child dies with the tray even on SIGKILL/crash (no orphans).
+
+    Observed 2026-12-08: killing the tray left the supervised pipewire
+    running, and the next launch spawned a second chain, giving two
+    nodes named vetmic_source. PR_SET_PDEATHSIG prevents that class.
+    """
+    pr_set_pdeathsig = 1
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(
+        pr_set_pdeathsig, int(signal.SIGTERM), 0, 0, 0)
+
+
 class FilterChainProcess:
     """Supervises one dedicated `pipewire -c <generated config>` child."""
 
@@ -146,10 +161,19 @@ class FilterChainProcess:
         self.stop()
         log_path = state_dir() / "filter-chain.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log_file = open(log_path, "wb")  # truncate per launch
+        # Append, never truncate: the output-health watchdog logs its
+        # failures/rebuilds to this same file, and rebuild history must
+        # survive the restarts it describes. Launches are separated by
+        # a marker line instead.
+        self._log_file = open(log_path, "ab")
         self._proc = subprocess.Popen(
             ["pipewire", "-c", str(config_path)],
-            stdout=self._log_file, stderr=subprocess.STDOUT)
+            stdout=self._log_file, stderr=subprocess.STDOUT,
+            preexec_fn=_set_parent_death_signal)
+        self._log_file.write(
+            f"--- {datetime.now().isoformat(timespec='seconds')} "
+            f"filter chain started pid={self._proc.pid} ---\n".encode())
+        self._log_file.flush()
 
     def stop(self, timeout: float = 3.0) -> None:
         if self._proc is not None:
