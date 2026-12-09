@@ -51,9 +51,10 @@ def make_icon(enabled: bool) -> QIcon:
 
 
 def _autostart_exec() -> str:
-    installed = Path(f"/usr/bin/{APP_SLUG}")
-    if installed.exists():
-        return str(installed)
+    for installed in (Path(f"/usr/bin/{APP_SLUG}"),
+                      Path.home() / ".local" / "bin" / APP_SLUG):
+        if installed.exists():
+            return str(installed)
     repo_root = Path(__file__).resolve().parent.parent
     return f"env PYTHONPATH={repo_root} {sys.executable} -m {APP_SLUG}"
 

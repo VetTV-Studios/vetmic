@@ -42,6 +42,37 @@ scripts/install-plugin.sh --user     # -> ~/.ladspa/libdeep_filter_ladspa.so
 scripts/install-plugin.sh --system   # -> /usr/lib/ladspa/libdeep_filter_ladspa.so
 ```
 
+## Install (Bazzite / Fedora Atomic)
+
+Bazzite's root filesystem is immutable, so there is no system install and
+no `rpm-ostree` layering: everything goes in user space, and the app runs
+from the repo clone. From a checkout:
+
+```sh
+git clone https://github.com/VetTV-Studios/vetmic.git ~/Projects/vetmic
+cd ~/Projects/vetmic
+scripts/install-bazzite.sh
+```
+
+The script does, in order:
+
+1. **Plugin** — runs `scripts/install-plugin.sh --user`, so the pinned
+   DeepFilterNet v0.5.6 plugin lands in `~/.ladspa/` with its SHA-256
+   verified (same pin as above).
+2. **Python env** — creates a venv at `~/.local/share/vetmic/venv` and
+   installs PySide6 into it. The system Python is never touched.
+3. **Launcher + desktop entry** — writes `~/.local/bin/vetmic` (runs this
+   clone with that venv; re-run the script if you move the clone), a
+   desktop entry in `~/.local/share/applications/`, and the tray icon
+   under `~/.local/share/icons/`. Autostart uses the app's existing
+   Settings toggle (`~/.config/autostart/vetmic.desktop`), which points
+   at the user launcher.
+
+Runtime dependencies come from the Bazzite image itself: PipeWire,
+WirePlumber, `pactl` (libpulse), Python 3. Verified on Bazzite 45
+(Kinoite) with PipeWire 1.6.11, Python 3.15.2, PySide6 6.12.1
+(2026-12-08). The Arch/PKGBUILD path above is unchanged for CachyOS.
+
 ## Run
 
 Launch **VetMic** from the app menu or run `vetmic`. The tray menu toggles
