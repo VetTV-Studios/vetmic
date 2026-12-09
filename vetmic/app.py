@@ -20,7 +20,8 @@ from .health import (
 )
 from .plugin import find_plugin
 from .sources import (
-    get_default_source, list_capture_sources, set_default_source, source_exists,
+    PendingVolumeFix, get_default_source, get_source_volume_percent,
+    list_capture_sources, set_default_source, set_source_volume, source_exists,
 )
 from .state import (
     SLIDER_MAX_DB, SLIDER_MIN_DB, State, autostart_path, setup_logging, state_dir,
@@ -156,6 +157,7 @@ class Controller(QObject):
         self.state = State.load()
         self.process = FilterChainProcess()
         self._pending_default = False
+        self._pending_volume: PendingVolumeFix | None = None
         self._health = HealthTracker()
         self._sampling = False
 
@@ -261,6 +263,9 @@ class Controller(QObject):
             encoding="utf-8")
         self.process.start(config_path)
         self._pending_default = self.state.set_default
+        # One volume fix per chain (re)start, applied in _poll once the
+        # node appears — covers enable, settings apply, watchdog rebuild.
+        self._pending_volume = PendingVolumeFix()
         self._health.started(time.monotonic())
         if not self._health_timer.isActive():
             self._health_timer.start()
@@ -285,6 +290,7 @@ class Controller(QObject):
     def _stop_and_restore(self) -> None:
         self.process.stop()
         self._pending_default = False
+        self._pending_volume = None
         self._health_timer.stop()
         prev = self.state.previous_default_source
         if prev:
@@ -417,6 +423,25 @@ class Controller(QObject):
 
     # -- polling --------------------------------------------------------------
     def _poll(self) -> None:
+        if self._pending_volume is not None and self.process.running:
+            # Must settle before the watchdog's first judged window:
+            # _poll runs every 1 s and PendingVolumeFix settles 1.5 s
+            # after first sight of the node. Measured end to end
+            # 2026-12-08: confirmed at enable+3.8 s with a 2.0 s
+            # settle; shortened to 1.5 s for margin inside the
+            # watchdog's 4 s grace (health.py).
+            percent = (get_source_volume_percent(VIRTUAL_SOURCE_NAME)
+                       if source_exists(VIRTUAL_SOURCE_NAME) else None)
+            action = self._pending_volume.observe(percent, time.monotonic())
+            if action == "set":
+                if set_source_volume(VIRTUAL_SOURCE_NAME):
+                    logger.info("Virtual source volume set to 100%% (was %s%%)",
+                                percent)
+                else:
+                    logger.warning("Could not set virtual source volume")
+            elif action == "done":
+                logger.info("Virtual source volume confirmed at 100%")
+                self._pending_volume = None
         if self._pending_default and self.process.running:
             if source_exists(VIRTUAL_SOURCE_NAME):
                 if set_default_source(VIRTUAL_SOURCE_NAME):
