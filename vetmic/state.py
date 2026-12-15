@@ -18,6 +18,18 @@ SLIDER_MIN_DB = 0
 SLIDER_MAX_DB = 100
 SLIDER_DEFAULT_DB = 24
 
+MIN_THRESH_MIN_DB = -15
+MIN_THRESH_MAX_DB = 35
+MIN_THRESH_DEFAULT_DB = -15
+
+MIN_BUFFER_MIN_FRAMES = 0
+MIN_BUFFER_MAX_FRAMES = 10
+MIN_BUFFER_DEFAULT_FRAMES = 0
+
+POST_FILTER_MIN_BETA = 0.0
+POST_FILTER_MAX_BETA = 0.05
+POST_FILTER_DEFAULT_BETA = 0.0
+
 
 def config_dir() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -38,6 +50,9 @@ def autostart_path() -> Path:
 class State:
     enabled: bool = False
     attenuation_db: int = SLIDER_DEFAULT_DB
+    min_threshold_db: int = MIN_THRESH_DEFAULT_DB
+    min_processing_buffer: int = MIN_BUFFER_DEFAULT_FRAMES
+    post_filter_beta: float = POST_FILTER_DEFAULT_BETA
     source_name: str = ""
     set_default: bool = True
     autostart: bool = False
@@ -57,6 +72,12 @@ class State:
         known = {f for f in cls.__dataclass_fields__}
         state = cls(**{k: v for k, v in data.items() if k in known})
         state.attenuation_db = max(SLIDER_MIN_DB, min(SLIDER_MAX_DB, int(state.attenuation_db)))
+        state.min_threshold_db = max(
+            MIN_THRESH_MIN_DB, min(MIN_THRESH_MAX_DB, int(state.min_threshold_db)))
+        state.min_processing_buffer = max(
+            MIN_BUFFER_MIN_FRAMES, min(MIN_BUFFER_MAX_FRAMES, int(state.min_processing_buffer)))
+        state.post_filter_beta = round(max(
+            POST_FILTER_MIN_BETA, min(POST_FILTER_MAX_BETA, float(state.post_filter_beta))), 3)
         return state
 
     def save(self) -> None:

@@ -36,8 +36,16 @@ from datetime import datetime
 from pathlib import Path
 
 from . import APP_NAME, VIRTUAL_SOURCE_DESCRIPTION, VIRTUAL_SOURCE_NAME
-from .plugin import attenuation_range_db
-from .state import SLIDER_MAX_DB, SLIDER_MIN_DB, config_dir, state_dir
+from .plugin import (
+    attenuation_range_db, min_buffer_range_frames, min_threshold_range_db,
+    post_filter_beta_range,
+)
+from .state import (
+    MIN_BUFFER_DEFAULT_FRAMES, MIN_BUFFER_MAX_FRAMES, MIN_BUFFER_MIN_FRAMES,
+    MIN_THRESH_DEFAULT_DB, MIN_THRESH_MAX_DB, MIN_THRESH_MIN_DB,
+    POST_FILTER_DEFAULT_BETA, POST_FILTER_MAX_BETA, POST_FILTER_MIN_BETA,
+    SLIDER_MAX_DB, SLIDER_MIN_DB, config_dir, state_dir,
+)
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 TEMPLATE_PATH = ASSETS_DIR / "deepfilter-mono-source.conf"
@@ -90,15 +98,48 @@ def clamp_attenuation_db(value: float, plugin_path: Path) -> int:
     return int(round(max(low, min(high, float(value)))))
 
 
+def clamp_min_threshold_db(value: float, plugin_path: Path) -> int:
+    low, high = min_threshold_range_db(plugin_path)
+    low = max(low, float(MIN_THRESH_MIN_DB))
+    high = min(high, float(MIN_THRESH_MAX_DB))
+    return int(round(max(low, min(high, float(value)))))
+
+
+def clamp_min_processing_buffer(value: float, plugin_path: Path) -> int:
+    low, high = min_buffer_range_frames(plugin_path)
+    low = max(low, float(MIN_BUFFER_MIN_FRAMES))
+    high = min(high, float(MIN_BUFFER_MAX_FRAMES))
+    return int(round(max(low, min(high, float(value)))))
+
+
+def clamp_post_filter_beta(value: float, plugin_path: Path) -> float:
+    low, high = post_filter_beta_range(plugin_path)
+    low = max(low, float(POST_FILTER_MIN_BETA))
+    high = min(high, float(POST_FILTER_MAX_BETA))
+    return round(max(low, min(high, float(value))), 3)
+
+
 def render_config(plugin_path: Path, attenuation_db: float, source_name: str,
-                  template: str | None = None) -> str:
+                  template: str | None = None,
+                  min_threshold_db: float = MIN_THRESH_DEFAULT_DB,
+                  min_processing_buffer: int = MIN_BUFFER_DEFAULT_FRAMES,
+                  post_filter_beta: float = POST_FILTER_DEFAULT_BETA) -> str:
     if template is None:
         template = TEMPLATE_PATH.read_text(encoding="utf-8")
     entry = _extract_filter_chain_entry(template)
-    value = clamp_attenuation_db(attenuation_db, plugin_path)
+    atten = clamp_attenuation_db(attenuation_db, plugin_path)
+    min_thresh = clamp_min_threshold_db(min_threshold_db, plugin_path)
+    min_buf = clamp_min_processing_buffer(min_processing_buffer, plugin_path)
+    post_beta = clamp_post_filter_beta(post_filter_beta, plugin_path)
     entry = _replace_once(entry, _UPSTREAM_PLUGIN_PATH, str(plugin_path), "plugin path")
+    controls = (
+        f'"Attenuation Limit (dB)" {atten}\n'
+        f'                            "Min processing threshold (dB)" {min_thresh}\n'
+        f'                            "Min Processing Buffer (frames)" {min_buf}\n'
+        f'                            "Post Filter Beta" {post_beta:.3f}'
+    )
     entry = _replace_once(entry, '"Attenuation Limit (dB)" 100',
-                          f'"Attenuation Limit (dB)" {value}', "attenuation control")
+                          controls, "attenuation control")
     if _UPSTREAM_DESCRIPTION not in entry:
         raise ValueError("upstream template: expected description not found")
     entry = entry.replace(_UPSTREAM_DESCRIPTION, VIRTUAL_SOURCE_DESCRIPTION)

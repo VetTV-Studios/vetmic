@@ -1,7 +1,8 @@
 # VetMic
 
-NVIDIA Broadcast–style AI microphone noise suppression for Arch Linux / CachyOS,
-using [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) on PipeWire.
+NVIDIA Broadcast–style AI microphone noise suppression for Linux (Arch / CachyOS,
+Fedora KDE, and Bazzite), using [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)
+on PipeWire.
 A small Qt tray app turns DeepFilterNet's LADSPA plugin into a virtual
 microphone — "VetMic — Noise-Canceling Microphone" — that Discord, OBS,
 Zoom, and browsers can select. No GPU needed; DeepFilterNet runs on CPU
@@ -42,6 +43,25 @@ scripts/install-plugin.sh --user     # -> ~/.ladspa/libdeep_filter_ladspa.so
 scripts/install-plugin.sh --system   # -> /usr/lib/ladspa/libdeep_filter_ladspa.so
 ```
 
+## Install (Fedora / Fedora KDE)
+
+On Fedora Workstation / KDE Plasma, VetMic installs into user space (no `sudo`
+required) and uses Fedora's native `python3-pyside6` package for clean KDE
+Wayland/tray integration (falling back to a local venv if `python3-pyside6` is
+not installed):
+
+```sh
+sudo dnf install python3-pyside6   # optional, recommended for native Qt/KDE integration
+git clone https://github.com/VetTV-Studios/vetmic.git ~/Projects/vetmic
+cd ~/Projects/vetmic
+scripts/install-fedora.sh
+```
+
+Runtime dependencies come from Fedora: PipeWire, WirePlumber, `pactl`
+(`pulseaudio-utils`), `pw-record` (`pipewire-utils`), Python 3, and
+`python3-pyside6`. Verified on Fedora 45 KDE Plasma (Wayland) with PipeWire
+1.6.12, Python 3.15.2, and PySide6 6.12.1 (2026-12-14).
+
 ## Install (Bazzite / Fedora Atomic)
 
 Bazzite's root filesystem is immutable, so there is no system install and
@@ -77,10 +97,13 @@ WirePlumber, `pactl` (libpulse), Python 3. Verified on Bazzite 45
 
 Launch **VetMic** from the app menu or run `vetmic`. The tray menu toggles
 noise suppression; Settings picks the physical microphone, the suppression
-strength (Attenuation Limit, 0–100 dB, default 24 dB, applied on slider
-release — expect a sub-second dropout), whether VetMic becomes the default
-microphone while enabled (your previous default is restored on disable/quit;
-the default *output* is never touched), and autostart on login.
+strength (Attenuation Limit, 0–100 dB, default 24 dB), the built-in
+DeepFilterNet SNR noise gate (Min processing threshold, −15 to +35 dB,
+default −15 dB / off), Gate Buffer (0–10 frames / 0–100 ms), Post Filter
+(Beta, 0.000–0.050), whether VetMic becomes the default microphone while
+enabled (your previous default is restored on disable/quit; the default
+*output* is never touched), and autostart on login. All slider changes apply
+on release — expect a sub-second dropout.
 
 State lives in `~/.config/vetmic/config.json`; logs in
 `~/.local/state/vetmic/` (`app.log`, `filter-chain.log`).

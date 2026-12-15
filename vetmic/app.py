@@ -24,6 +24,9 @@ from .sources import (
     list_capture_sources, set_default_source, set_source_volume, source_exists,
 )
 from .state import (
+    MIN_BUFFER_MAX_FRAMES, MIN_BUFFER_MIN_FRAMES,
+    MIN_THRESH_MAX_DB, MIN_THRESH_MIN_DB,
+    POST_FILTER_MAX_BETA, POST_FILTER_MIN_BETA,
     SLIDER_MAX_DB, SLIDER_MIN_DB, State, autostart_path, setup_logging, state_dir,
 )
 
@@ -112,8 +115,38 @@ class SettingsWindow(QWidget):
         self.slider.sliderReleased.connect(controller.on_slider_released)
         self.slider_label = QLabel()
         self._update_slider_label(controller.state.attenuation_db)
-        hint = QLabel("Applying a new strength restarts noise suppression "
-                      "and causes a brief (sub-second) audio dropout.")
+
+        self.gate_slider = QSlider(Qt.Horizontal)
+        self.gate_slider.setRange(MIN_THRESH_MIN_DB, MIN_THRESH_MAX_DB)
+        self.gate_slider.setValue(controller.state.min_threshold_db)
+        self.gate_slider.valueChanged.connect(self._update_gate_label)
+        self.gate_slider.sliderReleased.connect(controller.on_gate_released)
+        self.gate_label = QLabel()
+        self._update_gate_label(controller.state.min_threshold_db)
+
+        self.buffer_slider = QSlider(Qt.Horizontal)
+        self.buffer_slider.setRange(MIN_BUFFER_MIN_FRAMES, MIN_BUFFER_MAX_FRAMES)
+        self.buffer_slider.setValue(controller.state.min_processing_buffer)
+        self.buffer_slider.valueChanged.connect(self._update_buffer_label)
+        self.buffer_slider.sliderReleased.connect(controller.on_buffer_released)
+        self.buffer_label = QLabel()
+        self._update_buffer_label(controller.state.min_processing_buffer)
+
+        self.post_filter_slider = QSlider(Qt.Horizontal)
+        self.post_filter_slider.setRange(
+            int(round(POST_FILTER_MIN_BETA * 1000)),
+            int(round(POST_FILTER_MAX_BETA * 1000)))
+        self.post_filter_slider.setValue(
+            int(round(controller.state.post_filter_beta * 1000)))
+        self.post_filter_slider.valueChanged.connect(self._update_post_filter_label)
+        self.post_filter_slider.sliderReleased.connect(controller.on_post_filter_released)
+        self.post_filter_label = QLabel()
+        self._update_post_filter_label(self.post_filter_slider.value())
+
+        hint = QLabel("Applying new settings restarts noise suppression "
+                      "and causes a brief (sub-second) audio dropout.\n"
+                      "Higher Noise Gate mutes background TV/keyboard noise; "
+                      "if your voice clips, lower Noise Gate or raise Gate Buffer.")
         hint.setWordWrap(True)
 
         self.default_checkbox = QCheckBox(
@@ -128,6 +161,9 @@ class SettingsWindow(QWidget):
         form = QFormLayout()
         form.addRow("Microphone:", self.mic_combo)
         form.addRow(self.slider_label, self.slider)
+        form.addRow(self.gate_label, self.gate_slider)
+        form.addRow(self.buffer_label, self.buffer_slider)
+        form.addRow(self.post_filter_label, self.post_filter_slider)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(hint)
@@ -136,6 +172,18 @@ class SettingsWindow(QWidget):
 
     def _update_slider_label(self, value: int) -> None:
         self.slider_label.setText(f"Strength (Attenuation Limit): {value} dB")
+
+    def _update_gate_label(self, value: int) -> None:
+        suffix = " (off)" if value <= MIN_THRESH_MIN_DB else ""
+        self.gate_label.setText(f"Noise Gate (Min SNR): {value:+d} dB{suffix}")
+
+    def _update_buffer_label(self, value: int) -> None:
+        self.buffer_label.setText(f"Gate Buffer: {value} frames ({value * 10} ms)")
+
+    def _update_post_filter_label(self, milli_beta: int) -> None:
+        beta = milli_beta / 1000.0
+        suffix = " (off)" if milli_beta == 0 else ""
+        self.post_filter_label.setText(f"Post Filter (Beta): {beta:.3f}{suffix}")
 
     def refresh_mics(self) -> None:
         selected = self.controller.state.source_name
@@ -244,8 +292,10 @@ class Controller(QObject):
         self.state.enabled = True
         self.state.save()
         self._sync_ui()
-        logger.info("Noise suppression enabled (source=%s, %d dB)",
-                    self.state.source_name or "<default>", self.state.attenuation_db)
+        logger.info("Noise suppression enabled (source=%s, %d dB, gate=%+d dB, buf=%d, beta=%.3f)",
+                    self.state.source_name or "<default>", self.state.attenuation_db,
+                    self.state.min_threshold_db, self.state.min_processing_buffer,
+                    self.state.post_filter_beta)
         return True
 
     def disable(self) -> None:
@@ -259,7 +309,11 @@ class Controller(QObject):
         config_path = generated_config_path()
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(
-            render_config(plugin, self.state.attenuation_db, self.state.source_name),
+            render_config(
+                plugin, self.state.attenuation_db, self.state.source_name,
+                min_threshold_db=self.state.min_threshold_db,
+                min_processing_buffer=self.state.min_processing_buffer,
+                post_filter_beta=self.state.post_filter_beta),
             encoding="utf-8")
         self.process.start(config_path)
         self._pending_default = self.state.set_default
@@ -321,6 +375,30 @@ class Controller(QObject):
         if value == self.state.attenuation_db:
             return
         self.state.attenuation_db = value
+        self.state.save()
+        self._apply()
+
+    def on_gate_released(self) -> None:
+        value = self.settings.gate_slider.value()
+        if value == self.state.min_threshold_db:
+            return
+        self.state.min_threshold_db = value
+        self.state.save()
+        self._apply()
+
+    def on_buffer_released(self) -> None:
+        value = self.settings.buffer_slider.value()
+        if value == self.state.min_processing_buffer:
+            return
+        self.state.min_processing_buffer = value
+        self.state.save()
+        self._apply()
+
+    def on_post_filter_released(self) -> None:
+        value = round(self.settings.post_filter_slider.value() / 1000.0, 3)
+        if value == self.state.post_filter_beta:
+            return
+        self.state.post_filter_beta = value
         self.state.save()
         self._apply()
 
